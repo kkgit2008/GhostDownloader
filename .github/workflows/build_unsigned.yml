@@ -1,0 +1,207 @@
+name: Build Android Release (Unsigned)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android-libtorrent:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/checkout@v7
+        with:
+          repository: kkgit2008/GhostDownloader
+          path: android
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+
+      - name: Resolve libtorrent wheel versions
+        id: libtorrent
+        working-directory: android/build-scripts
+        run: echo "versions=$(./build_libtorrent_wheel.sh --print-versions)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache libtorrent wheel
+        id: libtorrent-cache
+        uses: actions/cache@v6
+        with:
+          path: android/build-scripts/dist
+          key: libtorrent-android-arm64-v8a-${{ steps.libtorrent.outputs.versions }}-${{ hashFiles('android/build-scripts/build_libtorrent_wheel.sh') }}
+
+      - name: Install wheel tool
+        if: ${{ steps.libtorrent-cache.outputs.cache-hit != 'true' }}
+        run: pip install wheel
+
+      - name: Build libtorrent wheel
+        if: ${{ steps.libtorrent-cache.outputs.cache-hit != 'true' }}
+        working-directory: android/build-scripts
+        run: ./build_libtorrent_wheel.sh --abi=arm64-v8a
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: libtorrent-arm64-v8a
+          path: android/build-scripts/dist/libtorrent-*.whl
+
+  android-wreq:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/checkout@v7
+        with:
+          repository: kkgit2008/GhostDownloader
+          path: android
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+
+      - name: Install tools
+        run: pip install lief wheel
+
+      - name: Patch wreq wheel
+        working-directory: android/build-scripts
+        run: ./patch_wreq_wheel.sh --abi=arm64-v8a
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wreq-arm64-v8a
+          path: android/build-scripts/dist/wreq-*.whl
+
+  android-kelpie:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/checkout@v7
+        with:
+          repository: kkgit2008/GhostDownloader
+          path: android
+
+      - uses: actions/checkout@v7
+        with:
+          repository: kkgit2008/kelpie
+          path: Kelpie
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: Kelpie/go.mod
+
+      - name: Build Kelpie
+        working-directory: android/build-scripts
+        env:
+          KELPIE_SRC: ${{ github.workspace }}/Kelpie
+        run: ./build_kelpie.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: kelpie-arm64-v8a
+          path: android/app/src/main/jniLibs/arm64-v8a/libkelpie.so
+
+  android-native-libs:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/checkout@v7
+        with:
+          repository: kkgit2008/GhostDownloader
+          path: android
+
+      - name: Fetch pre-built binaries
+        working-directory: android/build-scripts
+        run: ./fetch_android_libs.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: native-libs-arm64-v8a
+          path: android/app/src/main/jniLibs/arm64-v8a
+
+  build-android:
+    needs: [android-libtorrent, android-wreq, android-kelpie, android-native-libs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/checkout@v7
+        with:
+          repository: kkgit2008/GhostDownloader
+          path: android
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc \
+            /usr/local/share/boost /usr/local/share/powershell /opt/hostedtoolcache/CodeQL \
+            "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}" || true
+          sudo docker image prune -af || true
+          df -h /
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: libtorrent-arm64-v8a
+          path: android/build-scripts/dist
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: wreq-arm64-v8a
+          path: android/build-scripts/dist
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: kelpie-arm64-v8a
+          path: android/app/src/main/jniLibs/arm64-v8a
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: native-libs-arm64-v8a
+          path: android/app/src/main/jniLibs/arm64-v8a
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      # 读取版本号，仅用于重命名产物
+      - name: Read version
+        run: |
+          VERSION=$(grep -m 1 "versionName" android/app/build.gradle.kts | awk -F'"' '{print $2}' || echo "dev")
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      # 【关键】强制修改 Gradle 配置移除签名依赖，避免因缺 keystore.properties 报错
+      - name: Bypass release signing
+        run: |
+          if [ -f android/app/build.gradle.kts ]; then
+            sed -i 's/signingConfig\s*=\s*signingConfigs.getByName("release")//g' android/app/build.gradle.kts
+          elif [ -f android/app/build.gradle ]; then
+            sed -i 's/signingConfig\s*signingConfigs.release//g' android/app/build.gradle
+          fi
+          touch android/keystore.properties # 防止部分脚本检查文件是否存在
+
+      - name: Build Release APK (Unsigned)
+        working-directory: android
+        run: ./gradlew :app:assembleRelease
+
+      - name: Rename APK
+        run: |
+          APK=$(ls android/app/build/outputs/apk/release/*.apk | head -1)
+          DEST="Ghost-Downloader-v${VERSION}-Android-arm64-v8a-unsigned.apk"
+          mv "$APK" "$DEST"
+          echo "APK_FILE=$DEST" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Ghost-Downloader-v${{ env.VERSION }}-Android-arm64-v8a-unsigned
+          path: ${{ env.APK_FILE }}
+          if-no-files-found: error
