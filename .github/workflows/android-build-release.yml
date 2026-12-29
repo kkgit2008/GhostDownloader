@@ -6,7 +6,8 @@
 #
 # 关于架构：仓库当前只在 android/app/build.gradle.kts 里启用 arm64-v8a，
 # Chaquopy 依赖的 wreq / libtorrent wheel 也只有 arm64 版本。
-# 本工作流默认只构建 arm64-v8a；选择其它 ABI 时会自动改写 abiFilters
+# 架构在下拉框中单选（all = 三个架构各出一个包）。
+# 默认只构建 arm64-v8a；选择其它 ABI 时会自动改写 abiFilters
 # 与 wheel 文件名（android_24_<abi>.whl），但 .so 依赖是否可用
 # 取决于仓库自带的 build-scripts 是否支持该 ABI。
 #
@@ -19,13 +20,18 @@ name: Android Build / Release
 on:
   workflow_dispatch:
     inputs:
-      abis:
-        description: '目标架构：arm64-v8a / armeabi-v7a / x86_64 / all（多个用逗号分隔）'
+      abi:
+        description: '目标架构'
         required: true
         default: 'arm64-v8a'
-        type: string
+        type: choice
+        options:
+          - arm64-v8a
+          - armeabi-v7a
+          - x86_64
+          - all
       build_type:
-        description: '构建类型（release / debug 均使用 debug 签名）'
+        description: '构建类型'
         required: true
         default: 'release'
         type: choice
@@ -33,7 +39,7 @@ on:
           - release
           - debug
       package_zip:
-        description: '把 APK 打包为 ZIP（含 SHA256 校验）'
+        description: '打包 ZIP'
         required: true
         default: 'true'
         type: choice
@@ -41,20 +47,20 @@ on:
           - 'true'
           - 'false'
       create_release:
-        description: '上传到 GitHub Release（false 则只产出 Artifact）'
+        description: '发布到 Release'
         required: true
-        default: 'false'
+        default: 'true'
         type: choice
         options:
           - 'true'
           - 'false'
       release_tag:
-        description: 'Release 标签（留空 = v<版本号>）'
+        description: '标签（留空自动）'
         required: false
         default: ''
         type: string
       draft:
-        description: '草稿发布'
+        description: '草稿'
         required: true
         default: 'false'
         type: choice
@@ -97,7 +103,7 @@ jobs:
       - name: 解析版本号 / 标签 / 架构矩阵
         id: meta
         env:
-          ABIS_INPUT: ${{ github.event.inputs.abis || 'arm64-v8a' }}
+          ABIS_INPUT: ${{ github.event.inputs.abi || 'arm64-v8a' }}
           BUILD_TYPE_INPUT: ${{ github.event.inputs.build_type || 'release' }}
           CREATE_RELEASE_INPUT: ${{ github.event.inputs.create_release || 'true' }}
           PACKAGE_ZIP_INPUT: ${{ github.event.inputs.package_zip || 'true' }}
@@ -122,30 +128,19 @@ jobs:
 
           tag = os.environ["TAG_INPUT"].strip() or f"v{version}"
 
-          aliases = {
-              "arm64": "arm64-v8a", "arm64-v8a": "arm64-v8a",
-              "armv7": "armeabi-v7a", "armeabi-v7a": "armeabi-v7a",
-              "x64": "x86_64", "x86_64": "x86_64",
-          }
           wheel_tags = {
               "arm64-v8a": "arm64_v8a",
               "armeabi-v7a": "armeabi_v7a",
               "x86_64": "x86_64",
           }
 
-          abis = []
-          for item in os.environ["ABIS_INPUT"].split(","):
-              name = item.strip().lower()
-              if not name:
-                  continue
-              if name == "all":
-                  abis.extend(["arm64-v8a", "armeabi-v7a", "x86_64"])
-                  continue
-              abi = aliases.get(name)
-              if not abi:
-                  raise SystemExit(f"不支持的架构: {item}（可选 arm64-v8a / armeabi-v7a / x86_64 / all）")
-              abis.append(abi)
-          abis = list(dict.fromkeys(abis)) or ["arm64-v8a"]
+          selected = (os.environ.get("ABIS_INPUT") or "arm64-v8a").strip().lower()
+          if selected == "all":
+              abis = ["arm64-v8a", "armeabi-v7a", "x86_64"]
+          elif selected in wheel_tags:
+              abis = [selected]
+          else:
+              raise SystemExit(f"不支持的架构: {selected}")
 
           matrix = {"include": [
               {"abi": a, "wheel_tag": wheel_tags[a], "native": a == "arm64-v8a"}
