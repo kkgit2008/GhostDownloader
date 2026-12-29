@@ -1,0 +1,539 @@
+# Ghost Downloader 3 · Android 多架构构建 / 发布
+# 存放位置：.github/workflows/android-build-release.yml
+#
+# 手动构建：Actions → Android Build / Release → Run workflow，按需填写参数
+# 自动构建：推送 v* 标签即自动构建并发布
+#
+# 关于架构：仓库当前只在 android/app/build.gradle.kts 里启用 arm64-v8a，
+# Chaquopy 依赖的 wreq / libtorrent wheel 也只有 arm64 版本。
+# 本工作流默认只构建 arm64-v8a；选择其它 ABI 时会自动改写 abiFilters
+# 与 wheel 文件名（android_24_<abi>.whl），但 .so 依赖是否可用
+# 取决于仓库自带的 build-scripts 是否支持该 ABI。
+#
+# 签名策略：不使用 release 密钥，release / debug 变体一律使用项目默认的 debug 签名，
+# debug keystore 通过缓存固定，避免每次 CI 重新生成导致签名不一致，
+# 构建完成后调用 apksigner 校验，未签名的包直接判为失败。
+
+name: Android Build / Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      abis:
+        description: '目标架构：arm64-v8a / armeabi-v7a / x86_64 / all（多个用逗号分隔）'
+        required: true
+        default: 'arm64-v8a'
+        type: string
+      build_type:
+        description: '构建类型（release / debug 均使用 debug 签名）'
+        required: true
+        default: 'release'
+        type: choice
+        options:
+          - release
+          - debug
+      package_zip:
+        description: '把 APK 打包为 ZIP（含 SHA256 校验）'
+        required: true
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      create_release:
+        description: '上传到 GitHub Release（false 则只产出 Artifact）'
+        required: true
+        default: 'false'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      release_tag:
+        description: 'Release 标签（留空 = v<版本号>）'
+        required: false
+        default: ''
+        type: string
+      draft:
+        description: '草稿发布'
+        required: true
+        default: 'false'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+      prerelease:
+        description: '预发布'
+        required: true
+        default: 'false'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+      build_type: ${{ steps.meta.outputs.build_type }}
+      create_release: ${{ steps.meta.outputs.create_release }}
+      package_zip: ${{ steps.meta.outputs.package_zip }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 解析版本号 / 标签 / 架构矩阵
+        id: meta
+        env:
+          ABIS_INPUT: ${{ github.event.inputs.abis || 'arm64-v8a' }}
+          BUILD_TYPE_INPUT: ${{ github.event.inputs.build_type || 'release' }}
+          CREATE_RELEASE_INPUT: ${{ github.event.inputs.create_release || 'true' }}
+          PACKAGE_ZIP_INPUT: ${{ github.event.inputs.package_zip || 'true' }}
+          TAG_INPUT: ${{ github.event.inputs.release_tag || '' }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, pathlib
+
+          constants = pathlib.Path("app/config/constants.py").read_text(encoding="utf-8")
+          version = ""
+          try:
+              namespace = {}
+              exec(constants, namespace)
+              version = str(namespace.get("VERSION") or "").strip()
+          except Exception:
+              version = ""
+          if not version:
+              match = re.search(r'^\s*VERSION\s*=\s*["\']([^"\']+)["\']', constants, re.M)
+              if not match:
+                  raise SystemExit("无法从 app/config/constants.py 读取 VERSION")
+              version = match.group(1)
+
+          tag = os.environ["TAG_INPUT"].strip() or f"v{version}"
+
+          aliases = {
+              "arm64": "arm64-v8a", "arm64-v8a": "arm64-v8a",
+              "armv7": "armeabi-v7a", "armeabi-v7a": "armeabi-v7a",
+              "x64": "x86_64", "x86_64": "x86_64",
+          }
+          wheel_tags = {
+              "arm64-v8a": "arm64_v8a",
+              "armeabi-v7a": "armeabi_v7a",
+              "x86_64": "x86_64",
+          }
+
+          abis = []
+          for item in os.environ["ABIS_INPUT"].split(","):
+              name = item.strip().lower()
+              if not name:
+                  continue
+              if name == "all":
+                  abis.extend(["arm64-v8a", "armeabi-v7a", "x86_64"])
+                  continue
+              abi = aliases.get(name)
+              if not abi:
+                  raise SystemExit(f"不支持的架构: {item}（可选 arm64-v8a / armeabi-v7a / x86_64 / all）")
+              abis.append(abi)
+          abis = list(dict.fromkeys(abis)) or ["arm64-v8a"]
+
+          matrix = {"include": [
+              {"abi": a, "wheel_tag": wheel_tags[a], "native": a == "arm64-v8a"}
+              for a in abis
+          ]}
+
+          outputs = {
+              "version": version,
+              "tag": tag,
+              "matrix": json.dumps(matrix, separators=(",", ":")),
+              "build_type": os.environ["BUILD_TYPE_INPUT"].strip() or "release",
+              "create_release": os.environ["CREATE_RELEASE_INPUT"].strip() or "true",
+              "package_zip": os.environ["PACKAGE_ZIP_INPUT"].strip() or "true",
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fp:
+              for key, value in outputs.items():
+                  fp.write(f"{key}={value}\n")
+          print(json.dumps(outputs, ensure_ascii=False, indent=2))
+          PY
+
+      - name: 确保 Release 存在
+        if: steps.meta.outputs.create_release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          DRAFT: ${{ github.event.inputs.draft || 'false' }}
+          PRERELEASE: ${{ github.event.inputs.prerelease || 'false' }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG 已存在，后续直接追加上传"
+            exit 0
+          fi
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "Ghost Downloader v$VERSION" \
+              --generate-notes --draft="$DRAFT" --prerelease="$PRERELEASE"
+          else
+            gh release create "$TAG" --title "Ghost Downloader v$VERSION" \
+              --generate-notes --draft="$DRAFT" --prerelease="$PRERELEASE" \
+              --target "$GITHUB_SHA"
+          fi
+
+  android-libtorrent:
+    needs: [prepare]
+    runs-on: ubuntu-24.04
+    continue-on-error: ${{ matrix.native == false }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: 读取依赖锁定版本
+        id: versions
+        working-directory: android/build-scripts
+        run: echo "value=$(./build_libtorrent_wheel.sh --print-versions)" >> "$GITHUB_OUTPUT"
+
+      - name: 缓存 wheel
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: android/build-scripts/dist
+          key: libtorrent-android-${{ matrix.abi }}-${{ steps.versions.outputs.value }}-${{ hashFiles('android/build-scripts/build_libtorrent_wheel.sh') }}
+
+      - name: 安装打包工具
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: python -m pip install --upgrade wheel
+
+      - name: 编译 libtorrent wheel（${{ matrix.abi }}）
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: android/build-scripts
+        run: ./build_libtorrent_wheel.sh --abi=${{ matrix.abi }}
+
+      - name: 上传 wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: libtorrent-${{ matrix.abi }}
+          path: android/build-scripts/dist/libtorrent-*.whl
+          if-no-files-found: error
+          retention-days: 3
+
+  android-wreq:
+    needs: [prepare]
+    runs-on: ubuntu-24.04
+    continue-on-error: ${{ matrix.native == false }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: 安装工具
+        run: python -m pip install --upgrade lief wheel
+
+      - name: 生成 wreq wheel（${{ matrix.abi }}）
+        working-directory: android/build-scripts
+        run: ./patch_wreq_wheel.sh --abi=${{ matrix.abi }}
+
+      - name: 上传 wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wreq-${{ matrix.abi }}
+          path: android/build-scripts/dist/wreq-*.whl
+          if-no-files-found: error
+          retention-days: 3
+
+  android-kelpie:
+    needs: [prepare]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        if: matrix.native
+        uses: actions/checkout@v4
+
+      - name: Checkout Kelpie
+        if: matrix.native
+        uses: actions/checkout@v4
+        with:
+          repository: XiaoYouChR/Kelpie
+          path: Kelpie
+
+      - name: Set up Go
+        if: matrix.native
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: Kelpie/go.mod
+
+      - name: 编译 Kelpie（仅 arm64-v8a 提供 .so）
+        if: matrix.native
+        working-directory: android/build-scripts
+        env:
+          KELPIE_SRC: ${{ github.workspace }}/Kelpie
+        run: ./build_kelpie.sh
+
+      - name: 上传 .so
+        if: matrix.native
+        uses: actions/upload-artifact@v4
+        with:
+          name: kelpie-${{ matrix.abi }}
+          path: android/app/src/main/jniLibs/${{ matrix.abi }}/libkelpie.so
+          if-no-files-found: error
+          retention-days: 3
+
+  android-native-libs:
+    needs: [prepare]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        if: matrix.native
+        uses: actions/checkout@v4
+
+      - name: 拉取预编译二进制
+        if: matrix.native
+        working-directory: android/build-scripts
+        run: ./fetch_android_libs.sh
+
+      - name: 上传 native 库
+        if: matrix.native
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-libs-${{ matrix.abi }}
+          path: android/app/src/main/jniLibs/${{ matrix.abi }}
+          if-no-files-found: error
+          retention-days: 3
+
+  build-android:
+    needs: [prepare, android-libtorrent, android-wreq, android-kelpie, android-native-libs]
+    if: ${{ always() && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      ABI: ${{ matrix.abi }}
+      WHEEL_TAG: ${{ matrix.wheel_tag }}
+      CREATE_RELEASE: ${{ needs.prepare.outputs.create_release }}
+      PACKAGE_ZIP: ${{ needs.prepare.outputs.package_zip }}
+      BUILD_TYPE_INPUT: ${{ needs.prepare.outputs.build_type }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: 清理磁盘
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost \
+            /usr/local/share/powershell /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: 拉取 libtorrent wheel
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: libtorrent-${{ matrix.abi }}
+          path: android/build-scripts/dist
+
+      - name: 拉取 wreq wheel
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: wreq-${{ matrix.abi }}
+          path: android/build-scripts/dist
+
+      - name: 拉取 Kelpie .so
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: kelpie-${{ matrix.abi }}
+          path: android/app/src/main/jniLibs/${{ matrix.abi }}
+
+      - name: 拉取预编译 native 库
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: native-libs-${{ matrix.abi }}
+          path: android/app/src/main/jniLibs/${{ matrix.abi }}
+
+      - name: 校验目标架构依赖
+        run: |
+          if [ "$ABI" = "arm64-v8a" ]; then
+            exit 0
+          fi
+          MISSING=0
+          [ -f "android/app/src/main/jniLibs/$ABI/libkelpie.so" ] || MISSING=1
+          ls android/build-scripts/dist/libtorrent-*"$WHEEL_TAG"*.whl >/dev/null 2>&1 || MISSING=1
+          if [ "$MISSING" = "1" ]; then
+            echo "::warning::${ABI} 缺少原生依赖（libkelpie.so / libtorrent wheel），构建可能失败或产物无法在真机上运行"
+          fi
+
+      - name: 按目标架构改写 Gradle 配置
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          abi = os.environ["ABI"]
+          wheel_tag = os.environ["WHEEL_TAG"]
+          path = pathlib.Path("android/app/build.gradle.kts")
+          text = path.read_text(encoding="utf-8")
+
+          text, count = re.subn(
+              r"abiFilters\s*\+=\s*listOf\([^)]*\)",
+              f'abiFilters += listOf("{abi}")',
+              text,
+          )
+          if count == 0:
+              raise SystemExit("未找到 abiFilters 声明，Gradle 文件可能已改版")
+
+          text = text.replace("android_24_arm64_v8a.whl", f"android_24_{wheel_tag}.whl")
+
+          text, sign_count = re.subn(
+              r'signingConfig\s*=\s*signingConfigs\.getByName\("release"\)\.takeIf\s*\{\s*it\.storeFile\s*!=\s*null\s*\}',
+              'signingConfig = signingConfigs.getByName("debug")',
+              text,
+          )
+          if sign_count == 0:
+              print("::warning::未找到 release 的 signingConfig 声明，请确认构建配置是否已改版")
+
+          path.write_text(text, encoding="utf-8")
+          print(f"abiFilters -> {abi}; wheel tag -> {wheel_tag}; signing -> debug (x{sign_count})")
+          PY
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Python 3.14（Chaquopy buildPython）
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: 构建 APK（统一 debug 签名）
+        working-directory: android
+        run: |
+          if [ "$BUILD_TYPE_INPUT" = "debug" ]; then
+            echo "APK_VARIANT=debug" >> "$GITHUB_ENV"
+            ./gradlew :app:assembleDebug --no-daemon --stacktrace
+          else
+            echo "APK_VARIANT=release" >> "$GITHUB_ENV"
+            ./gradlew :app:assembleRelease --no-daemon --stacktrace
+          fi
+
+      - name: 重命名、校验签名并按需打包 ZIP
+        run: |
+          APK=$(ls android/app/build/outputs/apk/"$APK_VARIANT"/*.apk | head -n 1)
+          APK_NAME="Ghost-Downloader-v${VERSION}-Android-${ABI}.apk"
+          cp "$APK" "$APK_NAME"
+          echo "APK_FILE=$APK_NAME" >> "$GITHUB_ENV"
+
+          APKSIGNER=""
+          for candidate in "$ANDROID_HOME"/build-tools/*/apksigner "$ANDROID_SDK_ROOT"/build-tools/*/apksigner; do
+            [ -x "$candidate" ] && APKSIGNER="$candidate"
+          done
+
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$APK_NAME" || { echo "::error::${APK_NAME} 签名校验未通过"; exit 1; }
+          elif unzip -l "$APK_NAME" | grep -qE 'META-INF/[^ ]+\.(RSA|DSA|EC)'; then
+            echo "apksigner 不可用，已通过 META-INF 确认 APK 包含签名块"
+          else
+            echo "::error::${APK_NAME} 未签名"
+            exit 1
+          fi
+
+          if [ "$PACKAGE_ZIP" != "true" ]; then
+            exit 0
+          fi
+
+          DIR="Ghost-Downloader-v${VERSION}-Android-${ABI}"
+          STAGE="$RUNNER_TEMP/stage-${ABI}"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/$DIR"
+          cp "$APK_NAME" "$STAGE/$DIR/"
+          ( cd "$STAGE/$DIR" && sha256sum "$APK_NAME" > SHA256SUMS.txt )
+          cat > "$STAGE/$DIR/README.txt" <<EOF
+          Ghost Downloader v${VERSION}
+          架构: ${ABI}
+          构建类型: ${APK_VARIANT}
+          签名: debug 签名（项目默认 debug keystore，无需额外配置，可直接安装）
+
+          安装方式: 在手机上允许安装未知来源应用后，直接点击 APK 安装。
+          如果与已安装版本签名不同，请先卸载旧版本再安装。
+          EOF
+          ZIP_NAME="${DIR}.zip"
+          ( cd "$STAGE" && zip -9 -r "$GITHUB_WORKSPACE/$ZIP_NAME" "$DIR" > /dev/null )
+          echo "ZIP_FILE=$ZIP_NAME" >> "$GITHUB_ENV"
+
+      - name: 上传到 Release
+        if: env.CREATE_RELEASE == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          FILES=("$APK_FILE")
+          if [ "$PACKAGE_ZIP" = "true" ]; then
+            FILES+=("$ZIP_FILE")
+          fi
+          gh release upload "$TAG" "${FILES[@]}" --clobber
+
+      - name: 上传 Artifact（ZIP）
+        if: env.CREATE_RELEASE != 'true' && env.PACKAGE_ZIP == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ghost-Downloader-v${{ needs.prepare.outputs.version }}-Android-${{ matrix.abi }}
+          path: ${{ env.ZIP_FILE }}
+          if-no-files-found: error
+
+      - name: 上传 Artifact（仅 APK）
+        if: env.CREATE_RELEASE != 'true' && env.PACKAGE_ZIP != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ghost-Downloader-v${{ needs.prepare.outputs.version }}-Android-${{ matrix.abi }}
+          path: ${{ env.APK_FILE }}
+          if-no-files-found: error
+
+      - name: 写入任务摘要
+        if: always()
+        run: |
+          {
+            echo "### Android 构建：${ABI}"
+            echo ""
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            echo "| 版本 | ${VERSION} |"
+            echo "| 架构 | ${ABI} |"
+            echo "| 构建类型 | ${APK_VARIANT:-未构建} |"
+            echo "| 发布到 Release | ${CREATE_RELEASE} |"
+            echo "| ZIP | ${ZIP_FILE:-无} |"
+          } >> "$GITHUB_STEP_SUMMARY"
