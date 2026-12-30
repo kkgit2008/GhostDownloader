@@ -491,16 +491,18 @@ jobs:
           ( cd "$STAGE" && zip -9 -r "$GITHUB_WORKSPACE/$ZIP_NAME" "$DIR" > /dev/null )
           echo "ZIP_FILE=$ZIP_NAME" >> "$GITHUB_ENV"
 
-      - name: 上传到 Release
+      - name: 上传到 Release（ZIP / APK 二选一）
         if: env.CREATE_RELEASE == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          FILES=("$APK_FILE")
           if [ "$PACKAGE_ZIP" = "true" ]; then
-            FILES+=("$ZIP_FILE")
+            FILE="$ZIP_FILE"
+            gh release delete-asset "$TAG" "$APK_FILE" -y 2>/dev/null || true
+          else
+            FILE="$APK_FILE"
           fi
-          gh release upload "$TAG" "${FILES[@]}" --clobber
+          gh release upload "$TAG" "$FILE" --clobber
 
       - name: 上传 Artifact（ZIP）
         if: env.CREATE_RELEASE != 'true' && env.PACKAGE_ZIP == 'true'
