@@ -89,6 +89,9 @@ concurrency:
 jobs:
   prepare:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
@@ -97,6 +100,21 @@ jobs:
       create_release: ${{ steps.meta.outputs.create_release }}
       package_zip: ${{ steps.meta.outputs.package_zip }}
     steps:
+      - name: Purge stale artifacts (free storage quota)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # 只清 24 小时前的旧 artifact：进行中的运行不受影响；
+          # 失败运行遗留的产物立即释放存储配额，而不是等 retention 到期
+          ids=$(gh api "repos/$GH_REPO/actions/artifacts?per_page=100" --paginate \
+            --jq '.artifacts[] | select(.created_at < (now - 86400 | todate)) | .id' 2>/dev/null || true)
+          for id in $ids; do
+            echo "删除旧 artifact：#$id"
+            gh api -X DELETE "repos/$GH_REPO/actions/artifacts/$id" || true
+          done
+
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -226,7 +244,7 @@ jobs:
           name: libtorrent-${{ matrix.abi }}
           path: android/build-scripts/dist/libtorrent-*.whl
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 1
 
   android-wreq:
     needs: [prepare]
@@ -257,7 +275,7 @@ jobs:
           name: wreq-${{ matrix.abi }}
           path: android/build-scripts/dist/wreq-*.whl
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 1
 
   android-kelpie:
     needs: [prepare]
@@ -297,7 +315,7 @@ jobs:
           name: kelpie-${{ matrix.abi }}
           path: android/app/src/main/jniLibs/${{ matrix.abi }}/libkelpie.so
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 1
 
   android-native-libs:
     needs: [prepare]
@@ -322,7 +340,7 @@ jobs:
           name: native-libs-${{ matrix.abi }}
           path: android/app/src/main/jniLibs/${{ matrix.abi }}
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 1
 
   build-android:
     needs: [prepare, android-libtorrent, android-wreq, android-kelpie, android-native-libs]
@@ -512,6 +530,7 @@ jobs:
           path: ${{ env.ZIP_FILE }}
           if-no-files-found: error
 
+          retention-days: 1
       - name: 上传 Artifact（仅 APK）
         if: env.CREATE_RELEASE != 'true' && env.PACKAGE_ZIP != 'true'
         uses: actions/upload-artifact@v4
